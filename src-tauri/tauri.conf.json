@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Han-gyeop",
+  "version": "0.1.0",
+  "identifier": "dev.teampoem.hangyeop",
+  "build": {
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {"label":"main","title":"한겹","width":1120,"height":800,"minWidth":840,"minHeight":650,"center":true,"visible":false,"backgroundColor":"#f4f3ed"}
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost blob:; connect-src ipc: http://ipc.localhost 'self' asset: http://asset.localhost",
+      "assetProtocol": {"enable":true,"scope":["$APPCACHE/media/song-*/original.wav", "$APPCACHE/media/song-*/mix-*/mix.wav"]}
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "resources": {
+      "../scripts/setup_engine.py": "scripts/setup_engine.py",
+      "../engine/*.py": "engine/",
+      "../engine/*.json": "engine/",
+      "../engine/*.md": "engine/",
+      "../engine/*.txt": "engine/",
+      "../engine/vendor/bs_roformer/*.py": "engine/vendor/bs_roformer/",
+      "../engine/vendor/bs_roformer/LICENSE*": "engine/vendor/bs_roformer/"
+    },
+    "macOS": {"minimumSystemVersion": "14.0"}
+  }
+}

@@ -1,0 +1,7 @@
+# Inference components
+
+Han-gyeop reads user-installed checkpoints locally. The checkpoints are separate from the engine source.
+
+- The full-band separator loads one output head from ZFTurbo's MVSep Mega 53 Stems checkpoint with OpenMIRLab's `bs-roformer-infer`. The Mega model settings in `model_config.json` come from the corresponding training configuration. [Mega release and configuration](https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.21)
+- The lead separator uses the lead/rhythm MelBand-RoFormer checkpoint and configuration published in `listra92/MyModels/misc`. The vendored MelBand-RoFormer and attention implementation comes from the Music Source Separation Training project, based on BS-RoFormer by Phil Wang. Both MIT notices accompany the source in `vendor/bs_roformer`. [Lead/rhythm model files](https://huggingface.co/listra92/MyModels/tree/aae55d81e0bce315bcb17bcf46c40f23cce41f5b/misc) · [Model implementation](https://github.com/ZFTurbo/Music-Source-Separation-Training/tree/main/models/bs_roformer)
+- The offline solo classifier in `solo_model.py` runs the MERT encoder and segment classification head trained by Longshen Ou and colleagues. The model uses 24 kHz mono input and five-second windows. [Model weights](https://huggingface.co/LongshenOu/guitar-solo-segment-cls-mjn) · [Lead Instrument Detection](https://github.com/Sonata165/LeadInstrumentDetection)
