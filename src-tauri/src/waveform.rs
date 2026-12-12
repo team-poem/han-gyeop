@@ -45,8 +45,8 @@ fn analyze_wave(input: &mut (impl Read + Seek)) -> io::Result<(f64, Vec<f32>)> {
         input.seek(SeekFrom::Start(next))?;
     };
     let frames = bytes / 8;
-    let mut peaks = vec![0.0_f32; std::cmp::min(frames, 640) as usize];
-    let bins = peaks.len() as u64;
+    let bins = frames.min(640);
+    let mut envelope = vec![Amplitude::default(); bins as usize];
     let mut frame = 0u64;
     let mut buffer = [0u8; 65536];
     while frame < frames {
@@ -56,9 +56,51 @@ fn analyze_wave(input: &mut (impl Read + Seek)) -> io::Result<(f64, Vec<f32>)> {
             let left = f32::from_le_bytes(pair[..4].try_into().unwrap()).abs();
             let right = f32::from_le_bytes(pair[4..8].try_into().unwrap()).abs();
             let bin = (frame * bins / frames) as usize;
-            peaks[bin] = peaks[bin].max(left.max(right).min(1.));
+            let bucket = &mut envelope[bin];
+            bucket.peak = bucket.peak.max(left).max(right);
+            bucket.energy += f64::from(left).powi(2) + f64::from(right).powi(2);
+            bucket.samples += 2;
             frame += 1;
         }
     }
-    Ok((frames as f64 / 44100., peaks))
+    let heights = envelope.into_iter().map(Amplitude::height).collect();
+    Ok((frames as f64 / 44100., heights))
+}
+
+#[derive(Clone, Default)]
+struct Amplitude {
+    peak: f32,
+    energy: f64,
+    samples: usize,
+}
+
+impl Amplitude {
+    fn height(self) -> f32 {
+        // Show changes in sustained level even when the peaks all reach full scale.
+        let rms = (self.energy / self.samples as f64).sqrt() as f32;
+        (0.9 * rms + 0.1 * self.peak).min(1.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Amplitude;
+
+    #[test]
+    fn sustained_audio_is_taller_than_a_single_hit_with_the_same_peak() {
+        let height = |peak, energy| {
+            Amplitude {
+                peak,
+                energy,
+                samples: 100,
+            }
+            .height()
+        };
+        assert_eq!(height(0., 0.), 0.);
+        let hit = height(1., 1.);
+        let sustained = height(1., 100.);
+        assert!(hit > 0. && hit < sustained);
+        assert_eq!(sustained, 1.);
+        assert_eq!(height(1.2, 144.), 1.);
+    }
 }

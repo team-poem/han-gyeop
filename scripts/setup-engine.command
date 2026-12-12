@@ -1,7 +1,10 @@
 #!/bin/sh
-# This launcher ships next to Han-gyeop.app in the macOS archive.
+# The same launcher ships inside the app and next to it in the ZIP.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
-setup="$here/Han-gyeop.app/Contents/Resources/scripts/setup_engine.py"
+case "$here" in
+  *.app/Contents/Resources) setup="$here/scripts/setup_engine.py" ;;
+  *) setup="$here/Han-gyeop.app/Contents/Resources/scripts/setup_engine.py" ;;
+esac
 if [ ! -f "$setup" ]; then
   setup="/Applications/Han-gyeop.app/Contents/Resources/scripts/setup_engine.py"
 fi

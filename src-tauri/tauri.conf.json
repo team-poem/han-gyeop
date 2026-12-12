@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Han-gyeop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "dev.teampoem.hangyeop",
   "build": {
     "devUrl": "http://localhost:1420",
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      {"label":"main","title":"한겹","width":1120,"height":800,"minWidth":840,"minHeight":650,"center":true,"visible":false,"backgroundColor":"#f4f3ed"}
+      {"label":"main","title":"한겹","width":1120,"height":800,"minWidth":840,"minHeight":650,"center":true,"visible":false,"backgroundColor":"#f7f6ef"}
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost blob:; connect-src ipc: http://ipc.localhost 'self' asset: http://asset.localhost",

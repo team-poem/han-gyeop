@@ -37,16 +37,23 @@ export async function readBrowserFile(file: File): Promise<Track> {
   try {
     const data = await audio.decodeAudioData(await file.arrayBuffer())
     const channels = Array.from({ length: data.numberOfChannels }, (_, ch) => data.getChannelData(ch))
-    const count = Math.min(1600, data.length)
+    const count = Math.min(640, data.length)
     const peaks: number[] = []
     for (let i = 0; i < count; i++) {
-      const first = Math.floor(i * data.length / count)
-      const last = Math.floor((i + 1) * data.length / count)
+      const first = Math.ceil(i * data.length / count)
+      const last = Math.ceil((i + 1) * data.length / count)
       let peak = 0
+      let energy = 0
       for (let j = first; j < last; j++) {
-        for (const channel of channels) peak = Math.max(peak, Math.abs(channel[j]))
+        for (const channel of channels) {
+          const sample = channel[j]
+          peak = Math.max(peak, Math.abs(sample))
+          energy += sample * sample
+        }
       }
-      peaks.push(peak)
+      // Match the desktop envelope calculation in waveform.rs.
+      const rms = Math.sqrt(energy / ((last - first) * channels.length))
+      peaks.push(Math.min(1, .9 * rms + .1 * peak))
     }
     return { id: crypto.randomUUID(), name: file.name, duration: data.duration, peaks, audioUrl: URL.createObjectURL(file) }
   } finally {

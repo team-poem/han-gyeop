@@ -10,8 +10,7 @@ use tauri::{AppHandle, Manager};
 pub const SETUP_HINT: &str =
     "시작 메뉴의 ‘한겹 엔진 설정’ 또는 설치 폴더의 setup-engine.cmd를 실행해 주세요.";
 #[cfg(not(windows))]
-pub const SETUP_HINT: &str =
-    "맥용 압축 파일에 들어 있는 ‘한겹 엔진 설정.command’를 열어 주세요.";
+pub const SETUP_HINT: &str = "맥용 압축 파일에 들어 있는 ‘한겹 엔진 설정.command’를 열어 주세요.";
 
 #[cfg(windows)]
 const VENV_PYTHON: &str = "Scripts/python.exe";
@@ -94,13 +93,51 @@ impl Runtime {
         })
     }
 
-    pub fn engine(&self) -> Result<Command, String> {
+    fn check_worker(&self) -> Result<(), String> {
         if !self.python.is_file() {
-            return Err(format!("분리 엔진을 찾을 수 없어요. {SETUP_HINT}"));
+            return Err(format!(
+                "처음 사용할 때 분리 엔진을 설치해 주세요. {SETUP_HINT}"
+            ));
         }
         if !self.script.is_file() {
             return Err("앱에 포함된 분리 코드가 없어요. 한겹을 다시 설치해 주세요.".into());
         }
+        Ok(())
+    }
+
+    pub fn check_installation(&self) -> Result<(), String> {
+        self.check_worker()?;
+        let ffmpeg_found = if self.ffmpeg.components().count() == 1 {
+            env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                .any(|dir| dir.join(&self.ffmpeg).is_file())
+        } else {
+            self.ffmpeg.is_file()
+        };
+        if !ffmpeg_found {
+            return Err(format!(
+                "음원 변환에 필요한 FFmpeg를 찾지 못했어요. {SETUP_HINT}"
+            ));
+        }
+        // setup_engine.py checks the full hashes once. Avoid reading gigabytes on startup.
+        for file in [
+            "mega.ckpt",
+            "lead.ckpt",
+            "solo-detection/segment_guitar_cls_mjn.ckpt",
+        ] {
+            if !self
+                .assets
+                .join(file)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            {
+                return Err(format!("모델 파일이 모두 설치되지 않았어요. {SETUP_HINT}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn engine(&self) -> Result<Command, String> {
+        self.check_worker()?;
         let mut cmd = Command::new(&self.python);
         cmd.arg("-u")
             .arg(&self.script)

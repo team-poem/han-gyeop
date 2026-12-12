@@ -30,7 +30,6 @@ const AUDIO_TYPES: &[&str] = &[
 struct Media {
     current: Mutex<Option<Arc<Song>>>,
     sequence: AtomicU64,
-    worker: Mutex<Option<WorkerGroup>>,
 }
 
 struct Song {
@@ -38,12 +37,82 @@ struct Song {
     id: String,
     source: PathBuf,
     duration: f64,
-    result: Mutex<Option<Arc<Render>>>,
+    edits: Mutex<Edits>,
 }
 
 struct Render {
     dir: TempDir,
     label: &'static str,
+    job_id: String,
+}
+
+const CANCELLED: &str = "작업을 취소했어요.";
+
+struct Job {
+    id: String,
+    group: Option<WorkerGroup>,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct Edits {
+    active: Option<Job>,
+    early_cancel: Option<String>,
+    last_finished: Option<String>,
+    result: Option<Arc<Render>>,
+}
+
+impl Edits {
+    fn begin(&mut self, job_id: String) -> AppResult<()> {
+        if self.active.is_some() {
+            return Err("이전 작업을 마무리하는 중이에요. 잠시 후 다시 시도해 주세요.".into());
+        }
+        if self.early_cancel.take().as_ref() == Some(&job_id) {
+            self.last_finished = Some(job_id);
+            return Err(CANCELLED.into());
+        }
+        self.active = Some(Job {
+            id: job_id,
+            group: None,
+            cancelled: false,
+        });
+        Ok(())
+    }
+
+    fn cancel(&mut self, requested: Option<&str>) -> bool {
+        let Some(job) = &mut self.active else {
+            // Tauri can dispatch a quick cancel before the async start command.
+            // Retain only the next cancellation for this song, keyed to its unique job.
+            if let Some(id) = requested {
+                if self.last_finished.as_deref() != Some(id) {
+                    self.early_cancel = Some(id.to_owned());
+                    return true;
+                }
+            }
+            return false;
+        };
+        if requested.is_some_and(|id| id != job.id) {
+            return false;
+        }
+        if !job.cancelled {
+            job.cancelled = true;
+            if let Some(group) = &job.group {
+                group.stop();
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self, outcome: AppResult<(Render, Output)>) -> AppResult<Output> {
+        let job = self.active.take().expect("only a reserved job can finish");
+        self.last_finished = Some(job.id);
+        if job.cancelled {
+            return Err(CANCELLED.into());
+        }
+        let (render, output) = outcome?;
+        self.result = Some(Arc::new(render));
+        Ok(output)
+    }
 }
 
 impl Song {
@@ -68,10 +137,16 @@ impl Media {
             .ok_or_else(|| "곡이 바뀌었어요. 다시 시도해 주세요.".into())
     }
 
-    fn stop_worker(&self) {
-        if let Some(group) = self.worker.lock().unwrap().as_ref() {
-            group.stop();
+    fn replace(&self, next: Option<Arc<Song>>, order: Option<u64>) -> AppResult<()> {
+        let mut current = self.current.lock().unwrap();
+        if order.is_some_and(|n| self.sequence.load(Ordering::SeqCst) != n) {
+            return Err("다른 음원을 여는 중이에요.".into());
         }
+        if let Some(previous) = current.as_ref() {
+            previous.edits.lock().unwrap().cancel(None);
+        }
+        *current = next;
+        Ok(())
     }
 }
 
@@ -94,8 +169,10 @@ struct Output {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Progress<'a> {
     id: &'a str,
+    job_id: &'a str,
     fraction: f64,
     message: &'a str,
 }
@@ -197,16 +274,9 @@ fn load(app: AppHandle, path: PathBuf, order: u64) -> AppResult<AudioInfo> {
         source,
         duration,
         id: id.clone(),
-        result: Mutex::new(None),
+        edits: Mutex::default(),
     });
-    let mut current = media.current.lock().unwrap();
-    if media.sequence.load(Ordering::SeqCst) != order {
-        return Err("다른 음원을 여는 중이에요.".into());
-    }
-    if current.is_some() {
-        media.stop_worker();
-    }
-    *current = Some(song);
+    media.replace(Some(song), Some(order))?;
     Ok(AudioInfo {
         id,
         name,
@@ -348,18 +418,16 @@ fn spawn_worker(
     WorkerGroup::spawn(&mut cmd).map_err(|e| format!("분리 엔진을 실행할 수 없어요: {e}"))
 }
 
-fn separate(
-    app: AppHandle,
-    id: String,
-    target: String,
-    mode: String,
-    start: Option<f64>,
-    end: Option<f64>,
-) -> AppResult<Output> {
-    let media = app.state::<Media>();
-    let song = media.song(&id)?;
-    let range = validate_options(&target, &mode, start, end, song.duration)?;
-    let rendered = Arc::new(Render {
+fn render(
+    runtime: &Runtime,
+    song: &Song,
+    job_id: String,
+    target: &str,
+    mode: &str,
+    range: Option<(f64, f64)>,
+    on_progress: impl FnMut(f64, &str),
+) -> AppResult<(Render, Output)> {
+    let rendered = Render {
         dir: TempBuilder::new()
             .prefix("mix-")
             .tempdir_in(song.dir.path())
@@ -367,66 +435,149 @@ fn separate(
         label: if mode == "solo" {
             "기타 솔로"
         } else {
-            target_label(&target).unwrap()
+            target_label(target).unwrap()
         },
-    });
+        job_id,
+    };
     let output = rendered.audio();
     let child = {
-        // Use the same lock order as load(): current, then worker.
-        let current = media.current.lock().unwrap();
-        if !current.as_ref().is_some_and(|s| s.id == id) {
-            return Err("곡이 바뀌었어요.".into());
-        }
-        let mut worker = media.worker.lock().unwrap();
-        if worker.is_some() {
-            return Err("이전 작업을 마무리하는 중이에요. 잠시 후 다시 시도해 주세요.".into());
-        }
-        *song.result.lock().unwrap() = None;
-        let runtime = Runtime::resolve(&app)?;
-        let (child, group) = spawn_worker(&runtime, &song, &output, &target, &mode, range)?;
-        *worker = Some(group);
+        // Cancellation must see either an unstarted job or its live process group.
+        let mut edits = song.edits.lock().unwrap();
+        let job = edits
+            .active
+            .as_mut()
+            .filter(|job| !job.cancelled)
+            .ok_or(CANCELLED)?;
+        let (child, group) = spawn_worker(runtime, song, &output, target, mode, range)?;
+        job.group = Some(group);
         child
     };
-    let result = read_worker(child, |fraction, message| {
-        let _ = app.emit(
-            "job-progress",
-            Progress {
-                id: &id,
-                fraction,
-                message,
-            },
-        );
-    });
-    let current = media.current.lock().unwrap();
-    let mut worker = media.worker.lock().unwrap();
-    *worker = None;
-    let (start, end) = result?;
-    if !current.as_ref().is_some_and(|s| s.id == id) {
-        return Err("곡이 바뀌었어요.".into());
-    }
+    let (start, end) = read_worker(child, on_progress)?;
     if !output.is_file() {
         return Err("결과 음원 파일을 찾지 못했어요.".into());
     }
-    *song.result.lock().unwrap() = Some(rendered);
-    Ok(Output {
-        audio_url: output,
-        start,
-        end,
-    })
+    Ok((
+        rendered,
+        Output {
+            audio_url: output,
+            start,
+            end,
+        },
+    ))
 }
 
 #[tauri::command]
 async fn separate_audio(
     app: AppHandle,
     id: String,
+    job_id: String,
     target: String,
     mode: String,
     start: Option<f64>,
     end: Option<f64>,
 ) -> AppResult<Output> {
-    tauri::async_runtime::spawn_blocking(move || separate(app, id, target, mode, start, end))
-        .await
-        .map_err(|e| e.to_string())?
+    let media = app.state::<Media>();
+    let (song, range) = {
+        let current = media.current.lock().unwrap();
+        let song = current
+            .as_ref()
+            .filter(|s| s.id == id)
+            .ok_or("곡이 바뀌었어요.")?;
+        let range = validate_options(&target, &mode, start, end, song.duration)?;
+        song.edits.lock().unwrap().begin(job_id.clone())?;
+        (song.clone(), range)
+    };
+    let working = song.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        let report = |fraction: f64, message: &str| {
+            let _ = app.emit(
+                "job-progress",
+                Progress {
+                    id: &id,
+                    job_id: &job_id,
+                    fraction,
+                    message,
+                },
+            );
+        };
+        report(0., "분리 작업을 준비하는 중");
+        let runtime = Runtime::resolve(&app)?;
+        render(
+            &runtime,
+            &working,
+            job_id.clone(),
+            &target,
+            &mode,
+            range,
+            report,
+        )
+    });
+    let outcome = task.await.map_err(|e| e.to_string()).and_then(|res| res);
+    let mut edits = song.edits.lock().unwrap();
+    edits.finish(outcome)
+}
+
+#[tauri::command]
+fn cancel_separation(app: AppHandle, id: String, job_id: String) -> bool {
+    app.state::<Media>()
+        .song(&id)
+        .is_ok_and(|song| song.edits.lock().unwrap().cancel(Some(&job_id)))
+}
+
+#[derive(Serialize)]
+struct EngineStatus {
+    ready: bool,
+    message: String,
+}
+
+#[tauri::command]
+async fn open_engine_setup(app: AppHandle) -> AppResult<()> {
+    let folder = app.path().resource_dir().map_err(|e| e.to_string())?;
+    // Only open the setup program bundled with this app. No path comes from the webview.
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .args(["-a", "Terminal"])
+            .arg(folder.join("setup-engine.command"))
+            .status()
+            .map_err(|_| SETUP_HINT)?;
+        if !status.success() {
+            return Err(SETUP_HINT.into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+        if !folder.join("setup-engine.cmd").is_file() {
+            return Err(SETUP_HINT.into());
+        }
+        let mut child = Command::new("cmd.exe")
+            .current_dir(folder)
+            .args(["/d", "/c", "setup-engine.cmd"])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|_| SETUP_HINT)?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn engine_status(app: AppHandle) -> EngineStatus {
+    match Runtime::resolve(&app).and_then(|runtime| runtime.check_installation()) {
+        Ok(()) => EngineStatus {
+            ready: true,
+            message: "분리 엔진이 준비됐어요.".to_owned(),
+        },
+        Err(message) => EngineStatus {
+            ready: false,
+            message,
+        },
+    }
 }
 
 fn encode_mp3(runtime: &Runtime, source: &Path, path: &Path) -> AppResult<()> {
@@ -456,13 +607,16 @@ fn encode_mp3(runtime: &Runtime, source: &Path, path: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
-async fn export_audio(app: AppHandle, id: String) -> AppResult<bool> {
+async fn export_audio(app: AppHandle, id: String, job_id: Option<String>) -> AppResult<bool> {
     let song = app.state::<Media>().song(&id)?;
     let rendered = song
-        .result
+        .edits
         .lock()
         .unwrap()
-        .clone()
+        .result
+        .as_ref()
+        .filter(|render| job_id.as_ref().is_none_or(|id| id == &render.job_id))
+        .cloned()
         .ok_or("먼저 제거 작업을 완료해 주세요.")?;
     let stem = song
         .source
@@ -515,6 +669,9 @@ fn main() {
             pick_audio,
             load_audio,
             separate_audio,
+            cancel_separation,
+            open_engine_setup,
+            engine_status,
             export_audio
         ])
         .build(tauri::generate_context!())
@@ -522,8 +679,7 @@ fn main() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 let media = app.state::<Media>();
-                media.stop_worker();
-                *media.current.lock().unwrap() = None;
+                let _ = media.replace(None, None);
             }
         });
 }
@@ -531,6 +687,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_only_affects_the_requested_job() {
+        let mut edits = Edits::default();
+        assert!(edits.cancel(Some("before")));
+        assert_eq!(edits.begin("before".into()).unwrap_err(), CANCELLED);
+        assert!(!edits.cancel(Some("before")));
+
+        edits.begin("queued".into()).unwrap();
+        assert!(!edits.cancel(Some("before")));
+        assert!(edits.cancel(Some("queued")));
+        assert!(edits.begin("overlap".into()).is_err());
+        assert_eq!(
+            edits.finish(Err("interrupted".into())).err().unwrap(),
+            CANCELLED
+        );
+        assert!(!edits.cancel(Some("queued")));
+
+        edits.begin("retry".into()).unwrap();
+        assert!(!edits.cancel(Some("queued")));
+        assert_eq!(
+            edits.finish(Err("unavailable".into())).err().unwrap(),
+            "unavailable"
+        );
+    }
 
     #[test]
     fn validate_range_and_guitar_solo() {
@@ -598,18 +779,48 @@ mod tests {
             source,
             duration,
             id: "test".to_owned(),
-            result: Mutex::new(None),
+            edits: Mutex::default(),
         };
-        let output = scratch.path().join("mix.wav");
-        let (child, _group) =
-            spawn_worker(&runtime, &song, &output, "drums", "range", Some((1., 3.)))?;
+        runtime.check_installation()?;
+        song.edits.lock().unwrap().begin("first".into())?;
         let mut last = 0.;
-        let (start, end) = read_worker(child, |fraction, _| {
-            assert!(fraction >= last);
-            last = fraction;
-        })?;
+        let outcome = render(
+            &runtime,
+            &song,
+            "first".into(),
+            "drums",
+            "range",
+            Some((1., 3.)),
+            |fraction, _| {
+                assert!(fraction >= last);
+                last = fraction;
+            },
+        );
+        let Output {
+            audio_url: output,
+            start,
+            end,
+        } = song.edits.lock().unwrap().finish(outcome)?;
         assert_eq!((start, end), (Some(1.), Some(3.)));
         assert!(last >= 0.95);
+        song.edits.lock().unwrap().begin("second".into())?;
+        let interrupted = render(
+            &runtime,
+            &song,
+            "second".into(),
+            "bass",
+            "full",
+            None,
+            |_, _| {
+                assert!(song.edits.lock().unwrap().cancel(Some("second")));
+            },
+        );
+        {
+            let mut edits = song.edits.lock().unwrap();
+            assert!(interrupted.is_err());
+            assert_eq!(edits.finish(interrupted).err().unwrap(), CANCELLED);
+            assert_eq!(edits.result.as_ref().unwrap().audio(), output);
+        }
         let (mix_duration, mix_peaks) = waveform::analyze(&output)?;
         assert_eq!(duration, mix_duration);
         assert_eq!(&mix_peaks[..150], &peaks[..150]);
